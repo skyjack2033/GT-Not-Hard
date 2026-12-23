@@ -9,5 +9,6 @@ on:
 
 jobs:
   build-and-test:
+    if: github.event.deleted != true
     uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@master
     secrets: inherit

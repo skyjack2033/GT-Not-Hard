@@ -2,3 +2,15 @@
 plugins {
     id 'com.gtnewhorizons.gtnhconvention'
 }
+
+if (System.getenv('GITHUB_ACTIONS') == 'true') {
+    tasks.withType(Jar).configureEach {
+        destinationDirectory.set(layout.buildDirectory.dir('intermediates/jars'))
+    }
+    tasks.named('reobfJar') {
+        destinationDirectory.set(layout.buildDirectory.dir('libs'))
+        if (!System.getenv('VERSION') && System.getenv('GITHUB_SHA')) {
+            archiveVersion.set(System.getenv('GITHUB_SHA').take(12))
+        }
+    }
+}

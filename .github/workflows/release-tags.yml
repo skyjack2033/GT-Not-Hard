@@ -3,12 +3,13 @@ name: Release tagged build
 
 on:
   push:
-    tags: [ '*' ]
+    tags: ['*', '!dev-build']
 
 permissions:
   contents: write
 
 jobs:
   release-tags:
+    if: github.event.deleted != true
     uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/release-tags.yml@master
     secrets: inherit
