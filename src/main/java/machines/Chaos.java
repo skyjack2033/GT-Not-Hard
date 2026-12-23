@@ -733,6 +733,11 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
     }
 
     @Override
+    public int getRecipeCatalystPriority() {
+        return -10_000;
+    }
+
+    @Override
     public @NotNull Collection<RecipeMap<?>> getAvailableRecipeMaps() {
         LinkedHashSet<RecipeMap<?>> maps = new LinkedHashSet<>(MachineRecipeCatalog.getChaosRecipeMaps());
         maps.add(ChaosRecipeMap.AssemblyLineNormalRecipe);
