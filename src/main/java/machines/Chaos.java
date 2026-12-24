@@ -23,7 +23,7 @@ import static gregtech.api.metatileentity.implementations.MTEBasicMachine.isVali
 import static gregtech.api.recipe.RecipeMaps.simpleWasherRecipes;
 import static gregtech.api.util.GTStructureUtility.buildHatchAdder;
 import static gregtech.common.misc.WirelessNetworkManager.addEUToGlobalEnergyMap;
-import static java.lang.Math.pow;
+import static gregtech.common.misc.WirelessNetworkManager.getUserEU;
 import static net.minecraft.util.StatCollector.translateToLocal;
 import static net.minecraft.util.StatCollector.translateToLocalFormatted;
 import static util.MachineLocalization.sendMode;
@@ -50,8 +50,8 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
+import net.minecraftforge.fluids.FluidStack;
 
-import org.apache.commons.lang3.ArrayUtils;
 import org.jetbrains.annotations.NotNull;
 
 import com.gtnewhorizon.structurelib.alignment.constructable.ISurvivalConstructable;
@@ -63,6 +63,7 @@ import com.gtnewhorizons.modularui.api.screen.ModularWindow;
 import com.gtnewhorizons.modularui.api.screen.UIBuildContext;
 import com.gtnewhorizons.modularui.common.widget.ButtonWidget;
 import com.gtnewhorizons.modularui.common.widget.FakeSyncWidget;
+import com.mofoga.gtnothard.Config;
 import com.mofoga.gtnothard.MyMod;
 
 import Recipes.ChaosRecipes.ChaosAntimatterRecipes;
@@ -108,11 +109,13 @@ import gregtech.api.util.GTRecipe;
 import gregtech.api.util.GTUtility;
 import gregtech.api.util.MultiblockTooltipBuilder;
 import gregtech.api.util.OverclockCalculator;
+import gregtech.api.util.ParallelHelper;
 import gregtech.common.blocks.ItemMachines;
 import gregtech.common.tileentities.machines.RecipeCheckReason;
 import mcp.mobius.waila.api.IWailaConfigHandler;
 import mcp.mobius.waila.api.IWailaDataAccessor;
 import util.ChaosManager;
+import util.ChaosParallel;
 import util.ChaosRuntimeBridge;
 import util.GTNotHardUITextures;
 import util.MachineRecipeCatalog;
@@ -128,7 +131,6 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
     }
 
     protected UUID ownerUUID;
-    protected boolean isRecipeProcessing = false;
     protected boolean wirelessMode = false;
     private BigInteger costEU = BigInteger.ZERO;
 
@@ -155,6 +157,7 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
     @Override
     public void saveNBTData(NBTTagCompound aNBT) {
         super.saveNBTData(aNBT);
+        aNBT.setInteger("lastParallel", lastParallel);
         aNBT.setBoolean("wirelessMode", wirelessMode);
         aNBT.setBoolean("downtierUEV", downtierUEV);
         aNBT.setInteger("mode", mode);
@@ -344,16 +347,13 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
         return false;
     }
 
-    private int getMaxParallel() {
+    private int getMultiplier(float base) {
         ItemStack controllerSlot = getControllerSlot();
-        if (controllerSlot == null) {
-            return 1;
-        }
-        if (controllerSlot.stackSize < 31 && !wirelessMode) {
-            return (int) pow(2, controllerSlot.stackSize);
-        } else {
-            return Integer.MAX_VALUE;
-        }
+        return ChaosParallel.multiplier(base, controllerSlot == null ? 0 : controllerSlot.stackSize);
+    }
+
+    private int getMaxParallel() {
+        return getMultiplier(Config.chaosParallelMultiplier);
     }
 
     private RecipeMap<?> fetchRecipeMap() {
@@ -775,62 +775,40 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
     @NotNull
     public CheckRecipeResult checkProcessing() {
         refreshMachine();
+        lastParallel = 0;
+        costEU = BigInteger.ZERO;
+        CheckRecipeResult result;
         if (runtimeMachine != null) {
+            processingLogic.clear();
             try {
-                return ChaosRuntimeBridge.checkProcessing(this, runtimeMachine, getMaxParallel());
+                result = ChaosRuntimeBridge.checkProcessing(this, runtimeMachine, getMaxParallel());
             } catch (ReflectiveOperationException | RuntimeException exception) {
-                MyMod.LOG.warn(
-                    "Chaos runtime bridge failed for "
-                        + (getControllerSlot() == null ? "unknown" : getControllerSlot().getDisplayName()),
-                    exception);
+                MyMod.LOG.warn("Chaos runtime bridge failed for " + runtimeMachine.getMetaName(), exception);
                 runtimeMachine = null;
+                updateMode = true;
+                return CheckRecipeResultRegistry.INTERNAL_ERROR;
             }
-        }
-
-        if (mLastRecipeMap == null) {
-            return SimpleCheckRecipeResult.ofFailure("no_machine");
-        }
-        if (mLockedToSingleRecipe && mSingleRecipeCheck != null) {
-            if (mSingleRecipeCheck.getRecipeMap() != mLastRecipeMap) {
+        } else {
+            if (mLastRecipeMap == null) return SimpleCheckRecipeResult.ofFailure("no_machine");
+            if (mLockedToSingleRecipe && mSingleRecipeCheck != null
+                && mSingleRecipeCheck.getRecipeMap() != mLastRecipeMap) {
                 return SimpleCheckRecipeResult.ofFailure("machine_mismatch");
             }
-        }
-
-        if (mLastRecipeMap != null && wirelessMode && ownerUUID != null) {
-            boolean succeeded = false;
-            CheckRecipeResult finalResult = CheckRecipeResultRegistry.SUCCESSFUL;
-
-            for (int i = 0; i < 32; i++) {
-                CheckRecipeResult result = wirelessModeProcessingLogic();
-                if (!result.wasSuccessful()) {
-                    finalResult = result;
-                    break;
+            if (wirelessMode && ownerUUID == null) return CheckRecipeResultRegistry.INTERNAL_ERROR;
+            result = super.checkProcessing();
+            if (result.wasSuccessful()) {
+                lastParallel = processingLogic.getCurrentParallels();
+                if (wirelessMode) {
+                    lEUt = 0;
+                    mMaxProgresstime = 128;
                 }
-                succeeded = true;
             }
-
-            updateSlots();
-            if (!succeeded) return finalResult;
-
-            mEfficiency = 10000;
-            mEfficiencyIncrease = 10000;
-            mMaxProgresstime = 128;
-            mMaxProgresstime = scaleProcessingTime(mMaxProgresstime, getMaxParallel());
-
-            return CheckRecipeResultRegistry.SUCCESSFUL;
         }
-        CheckRecipeResult result = super.checkProcessing();
         if (result.wasSuccessful()) {
-            mMaxProgresstime = scaleProcessingTime(mMaxProgresstime, getMaxParallel());
+            lastParallel = Math.max(1, lastParallel);
+            mMaxProgresstime = ChaosParallel.duration(mMaxProgresstime, getMultiplier(Config.chaosSpeedMultiplier));
         }
         return result;
-    }
-
-    private static int scaleProcessingTime(int processingTime, int machineCount) {
-        if (processingTime <= 1 || machineCount <= 1) {
-            return Math.max(1, processingTime);
-        }
-        return (int) Math.max(1L, ((long) processingTime + machineCount - 1L) / machineCount);
     }
 
     @Override
@@ -854,51 +832,13 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
     }
 
     @Override
-    public void startRecipeProcessing() {
-        isRecipeProcessing = true;
-        super.startRecipeProcessing();
-    }
-
-    @Override
-    public void endRecipeProcessing() {
-        super.endRecipeProcessing();
-        isRecipeProcessing = false;
-    }
-
-    protected void setupWirelessProcessingPowerLogic(ProcessingLogic logic) {
-        // wireless mode ignore voltage limit
-        logic.setAvailableVoltage(Long.MAX_VALUE);
-        logic.setAvailableAmperage(1);
-        logic.setAmperageOC(false);
-    }
-
-    public CheckRecipeResult wirelessModeProcessingLogic() {
-        if (!isRecipeProcessing) startRecipeProcessing();
-        setupProcessingLogic(processingLogic);
-        setupWirelessProcessingPowerLogic(processingLogic);
-
-        CheckRecipeResult result = doCheckRecipe();
-        if (!result.wasSuccessful()) return result;
-
-        costEU = BigInteger.valueOf(processingLogic.getCalculatedEut())
-            .multiply(BigInteger.valueOf(processingLogic.getDuration()))
-            .multiply(BigInteger.valueOf(getMaxParallel()))
-            .divide(BigInteger.valueOf(Integer.MAX_VALUE));
-
-        if (!addEUToGlobalEnergyMap(ownerUUID, costEU.multiply(BigInteger.valueOf(-1)))) {
-            return CheckRecipeResultRegistry.insufficientStartupPower(costEU);
-        }
-
-        mOutputItems = ArrayUtils.addAll(mOutputItems, processingLogic.getOutputItems());
-        mOutputFluids = ArrayUtils.addAll(mOutputFluids, processingLogic.getOutputFluids());
-
-        endRecipeProcessing();
-        return result;
-    }
-
-    @Override
     protected ProcessingLogic createProcessingLogic() {
         return new ProcessingLogic() {
+
+            private int wirelessLimit;
+            private BigInteger energyPerRecipe;
+            private ItemStack[] wirelessItems;
+            private FluidStack[] wirelessFluids;
 
             @Nonnull
             @Override
@@ -911,6 +851,46 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
                     && !isValidForLowGravity(recipe, getBaseMetaTileEntity().getWorld().provider.dimensionId)) {
                     return SimpleCheckRecipeResult.ofFailure("high_gravity");
                 }
+                if (wirelessMode) {
+                    energyPerRecipe = BigInteger
+                        .valueOf((long) Math.max(0, recipe.mEUt) * Math.max(1, recipe.mDuration));
+                    wirelessLimit = ChaosParallel.affordableLimit(
+                        ChaosParallel.scaleLimit(maxParallel, batchSize),
+                        getUserEU(ownerUUID),
+                        energyPerRecipe);
+                    if (wirelessLimit <= 0) return CheckRecipeResultRegistry.insufficientStartupPower(energyPerRecipe);
+                }
+                return CheckRecipeResultRegistry.SUCCESSFUL;
+            }
+
+            @Nonnull
+            @Override
+            protected ParallelHelper createParallelHelper(@Nonnull GTRecipe recipe) {
+                ParallelHelper helper = super.createParallelHelper(recipe);
+                if (!wirelessMode) return helper.setAvailableEUt(getMaxInputEu());
+                wirelessItems = GTUtility.copyItemArray(inputItems);
+                wirelessFluids = GTUtility.copyFluidArray(inputFluids);
+                return helper.setMaxParallel(wirelessLimit)
+                    .enableBatchMode(1)
+                    .setItemInputs(wirelessItems)
+                    .setFluidInputs(wirelessFluids);
+            }
+
+            @Nonnull
+            @Override
+            protected CheckRecipeResult onRecipeStart(@Nonnull GTRecipe recipe) {
+                if (!wirelessMode) return CheckRecipeResultRegistry.SUCCESSFUL;
+                BigInteger charge = energyPerRecipe.multiply(BigInteger.valueOf(calculatedParallels));
+                if (!addEUToGlobalEnergyMap(ownerUUID, charge.negate())) {
+                    return CheckRecipeResultRegistry.insufficientStartupPower(charge);
+                }
+                for (int i = 0; i < wirelessItems.length; i++) {
+                    if (inputItems[i] != null) inputItems[i].stackSize = wirelessItems[i].stackSize;
+                }
+                for (int i = 0; i < wirelessFluids.length; i++) {
+                    if (inputFluids[i] != null) inputFluids[i].amount = wirelessFluids[i].amount;
+                }
+                costEU = charge;
                 return CheckRecipeResultRegistry.SUCCESSFUL;
             }
 
@@ -939,10 +919,19 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
 
     @Override
     protected void setProcessingLogicPower(ProcessingLogic logic) {
-        logic.setAvailableVoltage(
-            (isMultiBlock ? getAverageInputVoltage() : GTValues.V[tTier])
-                * (mLastRecipeMap != null ? mLastRecipeMap.getAmperage() : 1));
-        logic.setAvailableAmperage(getMaxParallel());
+        if (wirelessMode) {
+            logic.setAvailableVoltage(Long.MAX_VALUE)
+                .setAvailableAmperage(1)
+                .setAmperageOC(false);
+            return;
+        }
+        long power = getMaxInputEu();
+        long voltage = GTUtility.mulSafe(
+            isMultiBlock ? getAverageInputVoltage() : GTValues.V[tTier],
+            mLastRecipeMap != null ? mLastRecipeMap.getAmperage() : 1);
+        voltage = Math.min(power, voltage);
+        logic.setAvailableVoltage(voltage);
+        logic.setAvailableAmperage(voltage > 0 ? power / voltage : 0);
         logic.setAmperageOC(true);
     }
 
@@ -1077,6 +1066,7 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
         ItemStack controllerSlot = getControllerSlot();
         if ((mLastRecipeMap != null || runtimeMachine != null) && controllerSlot != null) {
             tag.setString("Machine", controllerSlot.getDisplayName());
+            tag.setInteger("ChaosParallel", mMaxProgresstime > 0 ? lastParallel : 0);
             if (getSpecialMachine() && specialMachineType != null
                 && !specialMachineType.trim()
                     .isEmpty()) {
@@ -1108,7 +1098,7 @@ public class Chaos extends MTEExtendedPowerMultiBlockBase<Chaos> implements ISur
             currentTip.add(
                 translateToLocalFormatted(
                     "gtnothard.waila.parallel",
-                    EnumChatFormatting.YELLOW.toString() + getMaxParallel()));
+                    EnumChatFormatting.YELLOW.toString() + tag.getInteger("ChaosParallel")));
             if (tag.hasKey("EnergyConsume")) {
                 currentTip.add(
                     translateToLocalFormatted(
