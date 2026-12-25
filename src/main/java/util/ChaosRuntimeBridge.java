@@ -7,10 +7,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import net.minecraft.item.ItemStack;
 
 import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
+import gregtech.api.logic.ProcessingLogic;
 import gregtech.api.metatileentity.implementations.MTEEnhancedMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTEExtendedPowerMultiBlockBase;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
@@ -156,29 +158,40 @@ public final class ChaosRuntimeBridge {
         return null;
     }
 
-    public static CheckRecipeResult checkProcessing(MTEMultiBlockBase source, MTEMultiBlockBase delegate)
-        throws ReflectiveOperationException {
-        return checkProcessing(source, delegate, 1);
-    }
-
     public static CheckRecipeResult checkProcessing(MTEMultiBlockBase source, MTEMultiBlockBase delegate,
-        int machineCount) throws ReflectiveOperationException {
+        int multiplier) throws ReflectiveOperationException {
         syncToDelegate(source, delegate);
-        CheckRecipeResult result = invokeWithBase(source, delegate, delegate::checkProcessing);
-        if (result.wasSuccessful()) {
-            setProcessingTime(delegate, machineCount);
+        delegate.lastParallel = 0;
+        ProcessingLogic logic = (ProcessingLogic) getField(delegate, "processingLogic");
+        CheckRecipeResult result = invokeWithBase(
+            source,
+            delegate,
+            () -> checkWithParallel(delegate, logic, multiplier));
+        if (result.wasSuccessful() && delegate.lastParallel <= 0 && logic != null) {
+            delegate.lastParallel = logic.getCurrentParallels();
         }
         syncFromDelegate(delegate, source);
         return result;
     }
 
-    private static void setProcessingTime(MTEMultiBlockBase delegate, int machineCount) {
-        int processingTime = delegate.mMaxProgresstime;
-        if (processingTime <= 1 || machineCount <= 1) {
-            delegate.mMaxProgresstime = Math.max(1, processingTime);
-            return;
+    private static CheckRecipeResult checkWithParallel(MTEMultiBlockBase delegate, ProcessingLogic logic,
+        int multiplier) throws IllegalAccessException {
+        if (logic == null || multiplier == 1) return delegate.checkProcessing();
+        Field supplierField = findField(ProcessingLogic.class, "maxParallelSupplier");
+        Field limitField = findField(ProcessingLogic.class, "maxParallel");
+        Supplier<?> nativeSupplier = (Supplier<?>) supplierField.get(logic);
+        int nativeLimit = limitField.getInt(logic);
+        if (nativeSupplier != null) {
+            logic.setMaxParallelSupplier(() -> ChaosParallel.scaleLimit((int) nativeSupplier.get(), multiplier));
+        } else {
+            logic.setMaxParallel(ChaosParallel.scaleLimit(nativeLimit, multiplier));
         }
-        delegate.mMaxProgresstime = (int) Math.max(1L, ((long) processingTime + machineCount - 1L) / machineCount);
+        try {
+            return delegate.checkProcessing();
+        } finally {
+            supplierField.set(logic, nativeSupplier);
+            logic.setMaxParallel(nativeLimit);
+        }
     }
 
     public static boolean isCustomCheckProcessing(MTEMultiBlockBase delegate) {
